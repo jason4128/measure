@@ -144,6 +144,8 @@ export default function App() {
   const [showCloudProjects, setShowCloudProjects] = useState(false);
   const [cloudProjects, setCloudProjects] = useState<any[]>([]);
   const [isSaving, setIsSaving] = useState(false);
+  const [currentCloudProjectId, setCurrentCloudProjectId] = useState<string | null>(null);
+  const [currentCloudProjectName, setCurrentCloudProjectName] = useState<string>('');
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -248,11 +250,14 @@ export default function App() {
       return;
     }
     
-    // Prompt for Project Name
-    const rawName = window.prompt("請輸入專案名稱:", "新專案");
-    if (!rawName) return;
-    const pName = rawName.trim();
-    if (!pName) return;
+    let pName = currentCloudProjectName;
+    if (!currentCloudProjectId) {
+      // Prompt for Project Name only for new projects
+      const rawName = window.prompt("請輸入專案名稱:", "新專案");
+      if (!rawName) return;
+      pName = rawName.trim();
+      if (!pName) return;
+    }
 
     setIsSaving(true);
     try {
@@ -265,13 +270,16 @@ export default function App() {
         version: '2.0'
       };
 
-      const projectId = generateId();
+      const projectId = currentCloudProjectId || generateId();
       await setDoc(doc(db, 'projects', projectId), {
         userId: user.uid,
         name: pName,
         data: JSON.stringify(projectData),
         updatedAt: serverTimestamp()
-      });
+      }, { merge: true });
+      
+      setCurrentCloudProjectId(projectId);
+      setCurrentCloudProjectName(pName);
       alert('儲存成功！');
     } catch (e: any) {
       try {
@@ -318,9 +326,9 @@ export default function App() {
     }
   };
 
-  const loadProjectFromData = (dataStr: string) => {
+  const loadProjectFromData = (project: any) => {
     try {
-      const data = JSON.parse(dataStr);
+      const data = JSON.parse(project.data);
       if (data.version === '2.0') {
         setPages(data.pages || []);
         setCurrentPageId(data.currentPageId || null);
@@ -328,6 +336,8 @@ export default function App() {
         setCurrentCadPageId(data.currentCadPageId || null);
         setAppMode(data.appMode || 'measure');
       }
+      setCurrentCloudProjectId(project.id);
+      setCurrentCloudProjectName(project.name);
       setSelectedIds([]);
       setTool('select');
       setShowCloudProjects(false);
@@ -2890,7 +2900,7 @@ export default function App() {
                       </div>
                       <div className="flex items-center justify-between mt-2">
                         <button
-                          onClick={() => loadProjectFromData(p.data)}
+                          onClick={() => loadProjectFromData(p)}
                           className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold uppercase tracking-widest transition-colors"
                         >
                           開啟

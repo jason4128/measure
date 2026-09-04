@@ -14,10 +14,9 @@ service cloud.firestore {
 
     function isValidProject(data) {
       return data.keys().hasAll(['userId', 'name', 'data', 'updatedAt']) && 
-             data.keys().size() == 4 &&
              data.userId == request.auth.uid &&
              data.name is string && data.name.size() <= 100 && data.name.size() > 0 &&
-             data.data is string && data.data.size() <= 1000000 &&
+             data.data is string &&
              data.updatedAt == request.time;
     }
 
