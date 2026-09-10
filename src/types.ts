@@ -4,6 +4,13 @@ export interface Point {
   y: number;
 }
 
+export interface ProjectLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+}
+
 export interface Wall {
   id: string;
   points: Point[]; // Using points array for consistency with measurements
@@ -11,6 +18,7 @@ export interface Wall {
   height: number;
   color?: string;
   label?: string;
+  layerId?: string;
 }
 
 export interface Door {
@@ -18,6 +26,7 @@ export interface Door {
   points: Point[];
   width: number;
   label?: string;
+  layerId?: string;
 }
 
 export interface Scale {
@@ -38,6 +47,7 @@ export interface Measurement {
   height?: number;
   wallArea?: number;
   isRect?: boolean;
+  layerId?: string;
 }
 
 export interface ProjectPage {
@@ -50,6 +60,8 @@ export interface ProjectPage {
   doors: Door[];
   stageScale: number;
   stagePos: Point;
+  layers?: ProjectLayer[];
+  activeLayerId?: string;
 }
 
 export type Tool = 'select' | 'scale' | 'length' | 'area' | 'rect' | 'wall' | 'door';

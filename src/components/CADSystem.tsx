@@ -837,7 +837,7 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
                       y={(p1.y + p2.y) / 2 - 15 / page.stageScale} 
                       text={text} 
                       fill={stroke} 
-                      fontSize={14 / page.stageScale} 
+                      fontSize={20 / page.stageScale} 
                       align="center"
                       offsetX={((text.length * 8) / 2) / page.stageScale} 
                     />
@@ -862,7 +862,7 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
                     y={currentPoints[1].y + 10 / page.stageScale} 
                     text={getFormatDistance(currentPoints[0], currentPoints[1])}
                     fill="#00FF55"
-                    fontSize={14 / page.stageScale}
+                    fontSize={20 / page.stageScale}
                     shadowColor="black"
                     shadowBlur={4}
                     strokeEnabled={false}

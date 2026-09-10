@@ -25,7 +25,11 @@ import {
   Layers,
   FilePlus,
   Clipboard,
-  Pencil
+  Pencil,
+  Eye,
+  EyeOff,
+  Undo,
+  Redo
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Stage, Layer, Image as KonvaImage, Line, Circle, Text, Group, Rect } from 'react-konva';
@@ -38,6 +42,7 @@ import { CADSystem } from './components/CADSystem';
 import { db, auth } from './firebase';
 import { GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User, signInWithEmailAndPassword, createUserWithEmailAndPassword } from 'firebase/auth';
 import { collection, doc, setDoc, getDocs, query, where, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { useHistory } from './hooks/useHistory';
 
 declare global {
   interface Window {
@@ -96,10 +101,10 @@ const generateId = () => `${Date.now()}-${Math.random().toString(36).substr(2, 9
 
 export default function App() {
   const [appMode, setAppMode] = useState<AppMode>('measure');
-  const [cadPages, setCadPages] = useState<CADPage[]>([]);
+  const [cadPages, setCadPages, undoCad, redoCad, resetCadHistory] = useHistory<CADPage[]>([]);
   const [currentCadPageId, setCurrentCadPageId] = useState<string | null>(null);
 
-  const [pages, setPages] = useState<ProjectPage[]>([]);
+  const [pages, setPages, undoPages, redoPages, resetPagesHistory] = useHistory<ProjectPage[]>([]);
   const [currentPageId, setCurrentPageId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'2d' | '3d'>('2d');
   const [tool, setTool] = useState<Tool>('select');
@@ -330,9 +335,19 @@ export default function App() {
     try {
       const data = JSON.parse(project.data);
       if (data.version === '2.0') {
-        setPages(data.pages || []);
+        const loadedPages = data.pages?.map((p: ProjectPage) => {
+          if (!p.layers) {
+            return {
+              ...p,
+              layers: [{ id: 'default-layer', name: '預設圖層', visible: true, locked: false }],
+              activeLayerId: 'default-layer'
+            };
+          }
+          return p;
+        }) || [];
+        resetPagesHistory(loadedPages);
         setCurrentPageId(data.currentPageId || null);
-        setCadPages(data.cadPages || []);
+        resetCadHistory(data.cadPages || []);
         setCurrentCadPageId(data.currentCadPageId || null);
         setAppMode(data.appMode || 'measure');
       }
@@ -441,6 +456,18 @@ export default function App() {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA') return;
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (appMode === 'measure') redoPages();
+          else redoCad();
+        } else {
+          if (appMode === 'measure') undoPages();
+          else undoCad();
+        }
+        return;
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         setIsSpacePressed(true);
@@ -526,7 +553,9 @@ export default function App() {
             walls: [],
             doors: [],
             stageScale: 1,
-            stagePos: { x: 0, y: 0 }
+            stagePos: { x: 0, y: 0 },
+            layers: [{ id: 'default-layer', name: '預設圖層', visible: true, locked: false }],
+            activeLayerId: 'default-layer'
           };
           
           setPages(prev => {
@@ -557,7 +586,9 @@ export default function App() {
           walls: [],
           doors: [],
           stageScale: 1,
-          stagePos: { x: 0, y: 0 }
+          stagePos: { x: 0, y: 0 },
+          layers: [{ id: 'default-layer', name: '預設圖層', visible: true, locked: false }],
+          activeLayerId: 'default-layer'
         };
         setPages(prev => {
           const newPages = [...prev, newPage];
@@ -606,15 +637,16 @@ export default function App() {
 
   // Handle stage mouse events
   const handleMouseDown = (e: any) => {
+    const stage = e.target.getStage();
     if (e.evt.button === 1) {
       setIsMiddleMouseDown(true);
+      stage.startDrag();
       return;
     }
     if (isSpacePressed) {
       return;
     }
     if (!currentPage) return;
-    const stage = e.target.getStage();
     let point = stage.getRelativePointerPosition();
 
     if (e.evt.shiftKey && isDrawing && currentPoints.length > 0) {
@@ -716,7 +748,8 @@ export default function App() {
         thickness: 0.2,
         height: parseFloat(globalHeight) || 2.8,
         color: '#94a3b8',
-        label: `牆面 ${walls.length + 1}`
+        label: `牆面 ${walls.length + 1}`,
+        layerId: currentPage.activeLayerId || 'default-layer'
       };
       updateCurrentPage({ walls: [...walls, newWall] });
     } else if (tool === 'door') {
@@ -724,7 +757,8 @@ export default function App() {
         id: generateId(),
         points,
         width: scale ? (getDistance(points[0], points[1]) / scale.pixelDistance) * scale.realDistance : 0.9,
-        label: `門 ${doors.length + 1}`
+        label: `門 ${doors.length + 1}`,
+        layerId: currentPage.activeLayerId || 'default-layer'
       };
       updateCurrentPage({ doors: [...doors, newDoor] });
     }
@@ -747,7 +781,8 @@ export default function App() {
         value: realDist,
         unit: scale.unit,
         label: `長度測量 ${measurements.length + 1}`,
-        color: lengthColor
+        color: lengthColor,
+        layerId: currentPage.activeLayerId || 'default-layer'
       };
       updateCurrentPage({ measurements: [...measurements, newMeasurement] });
     } else if (tool === 'area' || tool === 'rect') {
@@ -765,7 +800,8 @@ export default function App() {
         unit: `${scale.unit}²`,
         label: `${tool === 'rect' ? '矩形' : '面積'}測量 ${measurements.length + 1}`,
         color: areaColor,
-        isRect: tool === 'rect'
+        isRect: tool === 'rect',
+        layerId: currentPage.activeLayerId || 'default-layer'
       };
       updateCurrentPage({ measurements: [...measurements, newMeasurement] });
     }
@@ -1218,7 +1254,8 @@ export default function App() {
           color: isCorridor ? '#f59e0b' : areaColor, // 區分走廊與房間顏色
           isRect: true,
           height: isNaN(h) ? undefined : h,
-          wallArea: (!isNaN(h) && perimeter) ? perimeter * h : undefined
+          wallArea: (!isNaN(h) && perimeter) ? perimeter * h : undefined,
+          layerId: currentPage.activeLayerId || 'default-layer'
         };
       });
 
@@ -1310,14 +1347,16 @@ export default function App() {
             thickness: 0.2,
             height: parseFloat(globalHeight) || 2.8,
             color: '#94a3b8',
-            label: item.label
+            label: item.label,
+            layerId: currentPage.activeLayerId || 'default-layer'
           });
         } else {
           newDoors.push({
             id: generateId(),
             points,
             width: currentPage.scale ? (getDistance(points[0], points[1]) / currentPage.scale.pixelDistance) * currentPage.scale.realDistance : 0.9,
-            label: item.label
+            label: item.label,
+            layerId: currentPage.activeLayerId || 'default-layer'
           });
         }
       });
@@ -1636,7 +1675,25 @@ export default function App() {
 
           {/* Tools */}
           <section>
-            <h2 className="text-[11px] font-serif italic opacity-50 uppercase tracking-wider mb-3">工具箱</h2>
+            <div className="flex justify-between items-center mb-3">
+              <h2 className="text-[11px] font-serif italic opacity-50 uppercase tracking-wider">工具箱</h2>
+              <div className="flex gap-1">
+                <button 
+                  onClick={() => appMode === 'measure' ? undoPages() : undoCad()}
+                  className="p-1 hover:bg-gray-200 transition-colors rounded-sm text-[#141414]"
+                  title="復原 (Ctrl+Z)"
+                >
+                  <Undo size={14} />
+                </button>
+                <button 
+                  onClick={() => appMode === 'measure' ? redoPages() : redoCad()}
+                  className="p-1 hover:bg-gray-200 transition-colors rounded-sm text-[#141414]"
+                  title="重做 (Ctrl+Shift+Z)"
+                >
+                  <Redo size={14} />
+                </button>
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <ToolButton 
                 active={tool === 'select'} 
@@ -1701,6 +1758,80 @@ export default function App() {
               />
             </div>
           </section>
+
+          {/* Project Layers */}
+          {currentPage && (
+            <section>
+              <div className="flex justify-between items-center mb-3">
+                <h2 className="text-[11px] font-serif italic opacity-50 uppercase tracking-wider">圖層管理</h2>
+                <button
+                  onClick={() => {
+                    const newLayer = {
+                      id: generateId(),
+                      name: `圖層 ${currentPage.layers ? currentPage.layers.length + 1 : 1}`,
+                      visible: true,
+                      locked: false
+                    };
+                    updateCurrentPage({
+                      layers: [...(currentPage.layers || [{id: 'default-layer', name: '預設圖層', visible: true, locked: false}]), newLayer],
+                      activeLayerId: newLayer.id
+                    });
+                  }}
+                  className="p-1 hover:bg-gray-200 transition-colors rounded-sm text-[#141414]"
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+              <div className="space-y-1">
+                {(currentPage.layers || [{id: 'default-layer', name: '預設圖層', visible: true, locked: false}]).map(layer => (
+                  <div 
+                    key={layer.id}
+                    className={`flex items-center justify-between p-2 text-xs border border-[#141414] cursor-pointer transition-colors ${currentPage.activeLayerId === layer.id ? 'bg-[#141414] text-[#E4E3E0]' : 'bg-white hover:bg-gray-50 text-[#141414]'}`}
+                    onClick={() => updateCurrentPage({ activeLayerId: layer.id })}
+                  >
+                    <div className="flex items-center gap-2 flex-1">
+                      <button 
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          updateCurrentPage({
+                            layers: currentPage.layers?.map(l => l.id === layer.id ? { ...l, visible: !l.visible } : l)
+                          });
+                        }}
+                        className={`opacity-70 hover:opacity-100 ${currentPage.activeLayerId === layer.id ? 'text-[#E4E3E0]' : 'text-[#141414]'}`}
+                      >
+                        {layer.visible ? <Eye size={14} /> : <EyeOff size={14} />}
+                      </button>
+                      <input 
+                        type="text"
+                        value={layer.name}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          updateCurrentPage({
+                            layers: currentPage.layers?.map(l => l.id === layer.id ? { ...l, name: e.target.value } : l)
+                          });
+                        }}
+                        className={`bg-transparent outline-none w-24 ${currentPage.activeLayerId === layer.id ? 'text-[#E4E3E0]' : 'text-[#141414]'}`}
+                      />
+                    </div>
+                    {layer.id !== 'default-layer' && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          updateCurrentPage({
+                            layers: currentPage.layers?.filter(l => l.id !== layer.id),
+                            activeLayerId: currentPage.activeLayerId === layer.id ? 'default-layer' : currentPage.activeLayerId
+                          });
+                        }}
+                        className={`opacity-50 hover:opacity-100 hover:text-red-500 transition-colors ${currentPage.activeLayerId === layer.id ? 'text-[#E4E3E0]' : 'text-[#141414]'}`}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Global Settings */}
           <section className="p-4 border border-[#141414] bg-white/40">
@@ -2354,7 +2485,10 @@ export default function App() {
                 {image && <KonvaImage image={image} />}
                 
                 {/* Walls */}
-                {currentPage.walls.map((w) => (
+                {currentPage.walls.filter(w => {
+                  const l = currentPage.layers?.find(layer => layer.id === (w.layerId || 'default-layer'));
+                  return l ? l.visible : true;
+                }).map((w) => (
                   <Group key={w.id} onClick={() => toggleSelection(w.id)}>
                     <Line
                       points={w.points.flatMap(p => [p.x, p.y])}
@@ -2378,7 +2512,10 @@ export default function App() {
                 ))}
 
                 {/* Doors */}
-                {currentPage.doors.map((d) => (
+                {currentPage.doors.filter(d => {
+                  const l = currentPage.layers?.find(layer => layer.id === (d.layerId || 'default-layer'));
+                  return l ? l.visible : true;
+                }).map((d) => (
                   <Group key={d.id} onClick={() => toggleSelection(d.id)}>
                     <Line
                       points={d.points.flatMap(p => [p.x, p.y])}
@@ -2401,7 +2538,10 @@ export default function App() {
                 ))}
 
                 {/* Existing Measurements */}
-                {currentPage.measurements.map((m) => (
+                {currentPage.measurements.filter(m => {
+                  const l = currentPage.layers?.find(layer => layer.id === (m.layerId || 'default-layer'));
+                  return l ? l.visible : true;
+                }).map((m) => (
                   <Group 
                     key={m.id} 
                     onClick={() => toggleSelection(m.id)}
@@ -2459,7 +2599,7 @@ export default function App() {
                           x={m.points[0].x}
                           y={m.points[0].y - 20 / currentPage.stageScale}
                           text={`${m.label}: ${m.value.toFixed(2)} ${m.unit}`}
-                          fontSize={14 / currentPage.stageScale}
+                          fontSize={20 / currentPage.stageScale}
                           fontFamily="monospace"
                           fill="#141414"
                           align="center"
@@ -2520,7 +2660,7 @@ export default function App() {
                           x={m.points.reduce((acc, p) => acc + p.x, 0) / m.points.length}
                           y={m.points.reduce((acc, p) => acc + p.y, 0) / m.points.length}
                           text={`${m.label}: ${m.value.toFixed(2)} ${m.unit}${m.type === 'area' && getPingValue(m.value, m.unit) ? ` (${getPingValue(m.value, m.unit)} 坪)` : ''}${m.wallArea ? `\n牆面積: ${m.wallArea.toFixed(2)} ${m.unit}` : ''}`}
-                          fontSize={14 / currentPage.stageScale}
+                          fontSize={20 / currentPage.stageScale}
                           fontFamily="monospace"
                           fill="#141414"
                           align="center"
@@ -2597,7 +2737,7 @@ export default function App() {
                     x={(currentPoints[currentPoints.length - 1].x + previewPoint.x) / 2}
                     y={(currentPoints[currentPoints.length - 1].y + previewPoint.y) / 2 - 20 / currentPage.stageScale}
                     text={`${((getDistance(currentPoints[currentPoints.length - 1], previewPoint) / currentPage.scale.pixelDistance) * currentPage.scale.realDistance).toFixed(2)} ${currentPage.scale.unit}`}
-                    fontSize={14 / currentPage.stageScale}
+                    fontSize={20 / currentPage.stageScale}
                     fontFamily="monospace"
                     fill="#ef4444"
                     align="center"
