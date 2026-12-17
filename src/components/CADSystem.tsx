@@ -1,8 +1,14 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { Stage, Layer, Line, Rect, Circle, Text, Group, Arc } from 'react-konva';
-import { MousePointer2, Move, Square, Circle as CircleIcon, Minus, Pencil, Type, Trash2, Undo, Redo, Download, Grid3X3, Settings2, Columns, Ruler, Maximize, DoorOpen, PanelLeft, Layers as LayersIcon, Eye, EyeOff, Lock, Unlock, Plus } from 'lucide-react';
-import { CADPage, CADShape, Point, Scale, CADLayer } from '../types';
+import { Stage, Layer, Line, Rect, Circle, Text, Group, Arc, Image as KonvaImage } from 'react-konva';
+import useImage from 'use-image';
+import { MousePointer2, Move, Square, Circle as CircleIcon, Minus, Pencil, Type, Trash2, Undo, Redo, Download, Grid3X3, Settings2, Columns, Ruler, Maximize, DoorOpen, PanelLeft, Layers as LayersIcon, Eye, EyeOff, Lock, Unlock, Plus, Stamp, FileDown } from 'lucide-react';
+import { CADPage, CADShape, Point, Scale, CADLayer, LegendMarker } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
+import { LegendFormModal } from './LegendFormModal';
+import { LegendOverlayLayer } from './LegendOverlayLayer';
+import { LegendPanel } from './LegendPanel';
+import { PdfExportModal } from './PdfExportModal';
+import { createDefaultLegendPresets, LegendSymbolIcon } from '../utils/legendPresets';
 
 export const generateId = () => `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
@@ -11,7 +17,7 @@ interface CADSystemProps {
   updatePage: (updates: Partial<CADPage>) => void;
 }
 
-type CADTool = 'select' | 'line' | 'rect' | 'circle' | 'text' | 'pan' | 'door_swing' | 'door_sliding' | 'window' | 'dimension' | 'scale';
+type CADTool = 'select' | 'line' | 'rect' | 'circle' | 'text' | 'pan' | 'door_swing' | 'door_sliding' | 'window' | 'dimension' | 'scale' | 'legend';
 
 export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
   const [tool, setTool] = useState<CADTool>('select');
@@ -33,9 +39,56 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
   const [scaleInput, setScaleInput] = useState('100');
   const [scaleUnitInput, setScaleUnitInput] = useState('cm');
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [bgImageObj] = useImage(page?.backgroundImage || '');
+
+  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const dataUrl = event.target?.result as string;
+        updatePage({ 
+          backgroundImage: dataUrl,
+          backgroundOpacity: page?.backgroundOpacity ?? 0.5 
+        });
+      };
+      reader.readAsDataURL(file);
+    }
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
   const [panStart, setPanStart] = useState<Point | null>(null);
   const [selectionBox, setSelectionBox] = useState<{start: Point, current: Point} | null>(null);
   const [textPromptData, setTextPromptData] = useState<{show: boolean, point: Point | null, text: string}>({show: false, point: null, text: ''});
+
+  // Legend state for CAD Mode
+  const [showLegendFormModal, setShowLegendFormModal] = useState(false);
+  const [showPdfExportModal, setShowPdfExportModal] = useState(false);
+  const [activeLegendId, setActiveLegendId] = useState<string | null>(null);
+  const [legendPlacementSize, setLegendPlacementSize] = useState<number>(16);
+  const [selectedMarkerIds, setSelectedMarkerIds] = useState<string[]>([]);
+  const [legendPreviewPoint, setLegendPreviewPoint] = useState<Point | null>(null);
+  const [leftPanelTab, setLeftPanelTab] = useState<'layers' | 'legends'>('layers');
+
+  useEffect(() => {
+    if (page) {
+      setLegendPlacementSize(page.globalLegendSize ?? 16);
+    }
+  }, [page?.id]);
+
+  const applyAllLegendSize = (size: number) => {
+    const clamped = Math.max(6, Math.min(200, Math.round(size) || 16));
+    setLegendPlacementSize(clamped);
+    if (!page) return;
+    updatePage({
+      globalLegendSize: clamped,
+      legends: (page.legends || []).map(l => ({ ...l, defaultSize: clamped })),
+      legendMarkers: (page.legendMarkers || []).map(m => ({ ...m, size: clamped })),
+    });
+  };
 
   const stageRef = useRef<any>(null);
 
@@ -53,17 +106,34 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
       }
 
       if (e.key === 'Escape') {
+        if (isDrawing && tool === 'line' && currentPoints.length > 2) {
+          saveHistory(page.shapes);
+          const finalPoints = currentPoints.slice(0, -1);
+          updatePage({ shapes: [...page.shapes, {
+            id: generateId(),
+            type: 'line',
+            points: finalPoints,
+            color: strokeColor,
+            strokeWidth: strokeWidth,
+            layerId: activeLayerId
+          }]});
+        }
         setIsDrawing(false);
         setCurrentPoints([]);
         setSelectedIds([]);
-        setTool('select');
+        setSelectedMarkerIds([]);
+        if (!isDrawing) setTool('select');
       }
 
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedIds.length > 0 && page) {
+        if ((selectedIds.length > 0 || selectedMarkerIds.length > 0) && page) {
           saveHistory(page.shapes);
-          updatePage({ shapes: page.shapes.filter(s => !selectedIds.includes(s.id)) });
+          updatePage({
+            shapes: page.shapes.filter(s => !selectedIds.includes(s.id)),
+            legendMarkers: (page.legendMarkers || []).filter(m => !selectedMarkerIds.includes(m.id)),
+          });
           setSelectedIds([]);
+          setSelectedMarkerIds([]);
         }
       }
 
@@ -101,7 +171,7 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [selectedIds, page, history, historyStep]);
+  }, [selectedIds, selectedMarkerIds, page, history, historyStep, isDrawing, tool, currentPoints, strokeColor, strokeWidth, activeLayerId]);
 
   // Initial history setup
   useEffect(() => {
@@ -150,8 +220,20 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
   const getFormatDistance = (p1: Point, p2: Point) => {
     let px = Math.sqrt(Math.pow(p2.x - p1.x, 2) + Math.pow(p2.y - p1.y, 2));
     if (page?.scale) {
-      const real = (px / page.scale.pixelDistance) * page.scale.realDistance;
-      return `${real.toFixed(2)} ${page.scale.unit}`;
+      let real = (px / page.scale.pixelDistance) * page.scale.realDistance;
+      const baseUnit = page.scale.unit;
+      const displayUnit = page.dimensionUnit || baseUnit;
+      
+      if (baseUnit !== displayUnit) {
+        const toMeters: Record<string, number> = {
+          'mm': 0.001, 'cm': 0.01, 'm': 1, 'in': 0.0254, 'ft': 0.3048, 'px': 1
+        };
+        const fromM = toMeters[baseUnit.toLowerCase()] || 1;
+        const toM = toMeters[displayUnit.toLowerCase()] || 1;
+        real = real * (fromM / toM);
+      }
+      
+      return `${real.toFixed(page.dimensionPrecision ?? 2)} ${displayUnit}`;
     }
     return `${px.toFixed(1)} px`;
   };
@@ -180,7 +262,40 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
       setSelectionBox({ start: point, current: point });
       if (!e.evt.shiftKey) {
         setSelectedIds([]);
+        setSelectedMarkerIds([]);
       }
+      return;
+    }
+
+    if (tool === 'legend') {
+      const stage = e.target.getStage();
+      let point = stage.getRelativePointerPosition();
+      point = getSnappedPoint(point);
+      const currentLegends = page.legends || [];
+      if (currentLegends.length === 0) {
+        setShowLegendFormModal(true);
+        return;
+      }
+      const targetLegend = currentLegends.find(l => l.id === activeLegendId) || currentLegends[0];
+      if (!targetLegend) return;
+      const sizeToUse = Math.max(6, Math.min(200, legendPlacementSize || page.globalLegendSize || targetLegend.defaultSize || 16));
+      const newMarker: LegendMarker = {
+        id: generateId(),
+        legendId: targetLegend.id,
+        x: point.x,
+        y: point.y,
+        size: sizeToUse,
+        showCode: true,
+      };
+      const updatedLegends = targetLegend.visible
+        ? currentLegends
+        : currentLegends.map(l => l.id === targetLegend.id ? { ...l, visible: true } : l);
+      updatePage({
+        legends: updatedLegends,
+        legendMarkers: [...(page.legendMarkers || []), newMarker],
+        ...(page.globalLegendSize !== sizeToUse ? { globalLegendSize: sizeToUse } : {}),
+      });
+      setSelectedMarkerIds([newMarker.id]);
       return;
     }
 
@@ -198,34 +313,62 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
         setIsDrawing(true);
         setCurrentPoints([point, point]);
       } else {
-        // Finish drawing
-        setIsDrawing(false);
-        if (tool === 'scale') {
-           setScaleLine([currentPoints[0], point]);
-           setScaleModalOpen(true);
-           setCurrentPoints([]);
-           setTool('select');
-           return;
-        }
+        if (tool === 'line') {
+          if (e.evt.detail === 2) {
+            setIsDrawing(false);
+            const finalPoints = [...currentPoints];
+            finalPoints.pop(); // Remove the preview point
+            
+            if (finalPoints.length > 1) {
+              saveHistory(page.shapes);
+              const newShape: CADShape = {
+                id: generateId(),
+                type: 'line',
+                points: finalPoints,
+                color: strokeColor,
+                strokeWidth: strokeWidth,
+                layerId: activeLayerId
+              };
+              updatePage({ shapes: [...page.shapes, newShape] });
+            }
+            setCurrentPoints([]);
+          } else {
+            setCurrentPoints(prev => {
+              const newPoints = [...prev];
+              newPoints[newPoints.length - 1] = point;
+              newPoints.push(point);
+              return newPoints;
+            });
+          }
+        } else {
+          // Finish drawing
+          setIsDrawing(false);
+          if (tool === 'scale') {
+             setScaleLine([currentPoints[0], point]);
+             setScaleModalOpen(true);
+             setCurrentPoints([]);
+             setTool('select');
+             return;
+          }
 
-        saveHistory(page.shapes);
-        const newShape: CADShape = {
-          id: generateId(),
-          type: tool as CADShape['type'],
-          points: [currentPoints[0], point],
-          color: strokeColor,
-          strokeWidth: strokeWidth,
-          layerId: activeLayerId
-        };
-        
-        if (tool === 'dimension') {
-          newShape.value = getDistanceNumber(currentPoints[0], point);
-          newShape.unit = page?.scale?.unit || 'px';
-        }
+          saveHistory(page.shapes);
+          const newShape: CADShape = {
+            id: generateId(),
+            type: tool as CADShape['type'],
+            points: [currentPoints[0], point],
+            color: strokeColor,
+            strokeWidth: strokeWidth,
+            layerId: activeLayerId
+          };
+          
+          if (tool === 'dimension') {
+            newShape.value = getDistanceNumber(currentPoints[0], point);
+            newShape.unit = page?.scale?.unit || 'px';
+          }
 
-        updatePage({ shapes: [...page.shapes, newShape] });
-        setCurrentPoints([]);
-        // Multi-draw logic can be added here
+          updatePage({ shapes: [...page.shapes, newShape] });
+          setCurrentPoints([]);
+        }
       }
     }
   };
@@ -246,13 +389,20 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
       return;
     }
 
+    if (tool === 'legend' && page) {
+      const stage = e.target.getStage();
+      const pt = getSnappedPoint(stage.getRelativePointerPosition());
+      setLegendPreviewPoint(pt);
+      return;
+    }
+
     if (!isDrawing || !page) return;
     const stage = e.target.getStage();
     let point = stage.getRelativePointerPosition();
     point = getSnappedPoint(point);
 
     if (e.evt.shiftKey && currentPoints.length > 0) {
-      const start = currentPoints[0];
+      const start = currentPoints.length > 1 ? currentPoints[currentPoints.length - 2] : currentPoints[0];
       const dx = point.x - start.x;
       const dy = point.y - start.y;
       const angle = Math.atan2(dy, dx);
@@ -266,7 +416,11 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
       point = getSnappedPoint(point);
     }
 
-    setCurrentPoints(prev => [prev[0], point]);
+    setCurrentPoints(prev => {
+      const newPoints = [...prev];
+      newPoints[newPoints.length - 1] = point;
+      return newPoints;
+    });
   };
 
   const handleStageMouseUp = (e: any) => {
@@ -312,10 +466,18 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
         });
         
         const newIds = toSelect?.map(s => s.id) || [];
+        const toSelectMarkers = (page?.legendMarkers || []).filter(marker => {
+          const leg = (page?.legends || []).find(l => l.id === marker.legendId);
+          if (leg && (!leg.visible || leg.locked)) return false;
+          return marker.x >= minX && marker.x <= maxX && marker.y >= minY && marker.y <= maxY;
+        }).map(m => m.id);
+
         if (e.evt.shiftKey) {
             setSelectedIds(prev => Array.from(new Set([...prev, ...newIds])));
+            setSelectedMarkerIds(prev => Array.from(new Set([...prev, ...toSelectMarkers])));
         } else {
             setSelectedIds(newIds);
+            setSelectedMarkerIds(toSelectMarkers);
         }
         
         setSelectionBox(null);
@@ -494,12 +656,47 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
         <ToolBtn icon={<Undo size={18} />} active={false} onClick={handleUndo} disabled={historyStep <= 0} title="復原 (Ctrl+Z)" />
         <ToolBtn icon={<Redo size={18} />} active={false} onClick={handleRedo} disabled={historyStep >= history.length - 1} title="重做 (Ctrl+Y)" />
         <ToolBtn icon={<Trash2 size={18} />} active={false} onClick={() => {
-           if (selectedIds.length > 0) {
+           if (selectedIds.length > 0 || selectedMarkerIds.length > 0) {
              saveHistory(page.shapes);
-             updatePage({ shapes: page.shapes.filter(s => !selectedIds.includes(s.id)) });
+             updatePage({
+               shapes: page.shapes.filter(s => !selectedIds.includes(s.id)),
+               legendMarkers: (page.legendMarkers || []).filter(m => !selectedMarkerIds.includes(m.id)),
+             });
              setSelectedIds([]);
+             setSelectedMarkerIds([]);
            }
-        }} disabled={selectedIds.length === 0} title="刪除選取" />
+        }} disabled={selectedIds.length === 0 && selectedMarkerIds.length === 0} title="刪除選取" />
+        <div className="w-[1px] h-6 bg-[#2a2a2a] mx-1" />
+        <ToolBtn 
+          icon={<Stamp size={18} />} 
+          active={tool === 'legend'} 
+          onClick={() => {
+            const existingLegends = page.legends || [];
+            if (existingLegends.length === 0) {
+              const sizeToUse = page.globalLegendSize ?? legendPlacementSize ?? 16;
+              const presets = createDefaultLegendPresets(sizeToUse);
+              updatePage({ legends: presets, legendMarkers: page.legendMarkers || [], globalLegendSize: sizeToUse });
+              setActiveLegendId(presets[0].id);
+            } else if (!activeLegendId || !existingLegends.some(l => l.id === activeLegendId)) {
+              setActiveLegendId(existingLegends[0].id);
+            }
+            setLeftPanelTab('legends');
+            setTool('legend');
+          }} 
+          title="標記圖例" 
+        />
+        <ToolBtn 
+          icon={<Settings2 size={18} />} 
+          active={false} 
+          onClick={() => setShowLegendFormModal(true)} 
+          title="設定圖例表單" 
+        />
+        <ToolBtn 
+          icon={<FileDown size={18} className="text-[#00FF55]" />} 
+          active={false} 
+          onClick={() => setShowPdfExportModal(true)} 
+          title="輸出 PDF (區分各圖例)" 
+        />
       </div>
 
       {/* Properties Panel (if selected) */}
@@ -542,96 +739,307 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
             className="w-full accent-[#00FF55]" 
           />
         </div>
+
+        <div className="h-[1px] w-full bg-[#2a2a2a] my-1" />
+
+        <div className="flex flex-col gap-1.5">
+          <label className="text-[11px] text-[#E4E3E0]">網格大小 {page.gridSize}px</label>
+          <input 
+            type="range" min="5" max="100" step="5" 
+            value={page.gridSize} 
+            onChange={(e) => {
+              updatePage({ gridSize: parseInt(e.target.value) || 20 });
+            }}
+            className="w-full accent-[#00FF55]" 
+          />
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <label className="text-[11px] text-[#E4E3E0]">標註單位</label>
+          <select 
+            value={page.dimensionUnit || 'cm'}
+            onChange={(e) => updatePage({ dimensionUnit: e.target.value })}
+            className="w-full bg-[#0a0a0a] text-white border border-[#2a2a2a] rounded px-2 py-1 text-xs focus:outline-none focus:border-[#00FF55]"
+          >
+            <option value="px">px</option>
+            <option value="mm">mm</option>
+            <option value="cm">cm</option>
+            <option value="m">m</option>
+            <option value="in">inch</option>
+            <option value="ft">feet</option>
+          </select>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <label className="text-[11px] text-[#E4E3E0]">小數點位數</label>
+          <select 
+            value={page.dimensionPrecision ?? 2}
+            onChange={(e) => updatePage({ dimensionPrecision: parseInt(e.target.value) })}
+            className="w-full bg-[#0a0a0a] text-white border border-[#2a2a2a] rounded px-2 py-1 text-xs focus:outline-none focus:border-[#00FF55]"
+          >
+            <option value="0">0</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+          </select>
+        </div>
+
+        <div className="h-[1px] w-full bg-[#2a2a2a] my-1" />
+
+        <div className="flex flex-col gap-1.5">
+          <div className="flex justify-between items-center">
+            <label className="text-[11px] text-[#E4E3E0]">底圖設定</label>
+            {page.backgroundImage && (
+              <button 
+                onClick={() => updatePage({ backgroundImage: undefined })}
+                className="text-[10px] text-red-400 hover:text-red-300"
+              >
+                移除
+              </button>
+            )}
+          </div>
+          
+          <input 
+            type="file"
+            accept="image/*"
+            ref={fileInputRef}
+            onChange={handleImageUpload}
+            className="hidden"
+          />
+          <button 
+            onClick={() => fileInputRef.current?.click()}
+            className="w-full py-1.5 border border-[#2a2a2a] rounded text-xs hover:bg-[#2a2a2a] transition-colors"
+          >
+            {page.backgroundImage ? '更換底圖' : '上傳底圖'}
+          </button>
+          
+          {page.backgroundImage && (
+            <div className="flex flex-col gap-1 mt-1">
+              <label className="text-[10px] text-white/50">透明度 {Math.round((page.backgroundOpacity ?? 0.5) * 100)}%</label>
+              <input 
+                type="range" min="0" max="1" step="0.05" 
+                value={page.backgroundOpacity ?? 0.5} 
+                onChange={(e) => updatePage({ backgroundOpacity: parseFloat(e.target.value) })}
+                className="w-full accent-[#00FF55]" 
+              />
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Layer Management Panel */}
-      <div className="absolute left-4 top-4 z-10 bg-[#141414] border border-[#2a2a2a] rounded-xl shadow-2xl p-3 flex flex-col gap-3 w-56">
-        <div className="flex items-center justify-between text-xs font-medium text-white/50 uppercase tracking-widest shrink-0">
-          <div className="flex items-center gap-1">
-            <LayersIcon size={14} /> 圖層管理
-          </div>
-          <button 
-            onClick={() => {
-              const newLayer = { id: generateId(), name: `圖層 ${layers.length}`, visible: true, locked: false };
-              updatePage({
-                layers: [...layers, newLayer],
-                activeLayerId: newLayer.id
-              });
-            }} 
-            className="hover:text-white"
-            title="新增圖層"
+      {/* Layer & Legend Management Panel */}
+      <div className="absolute left-4 top-4 z-10 bg-[#141414] border border-[#2a2a2a] rounded-xl shadow-2xl p-3 flex flex-col gap-3 w-64 max-h-[85vh]">
+        <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#0a0a0a] rounded-lg border border-[#2a2a2a] shrink-0">
+          <button
+            type="button"
+            onClick={() => setLeftPanelTab('layers')}
+            className={`py-1.5 text-[11px] font-bold rounded-md flex items-center justify-center gap-1 transition-colors ${
+              leftPanelTab === 'layers' ? 'bg-[#2a2a2a] text-white' : 'text-white/50 hover:text-white'
+            }`}
           >
-            <Plus size={14}/>
+            <LayersIcon size={13} />
+            繪圖圖層
+          </button>
+          <button
+            type="button"
+            onClick={() => setLeftPanelTab('legends')}
+            className={`py-1.5 text-[11px] font-bold rounded-md flex items-center justify-center gap-1 transition-colors ${
+              leftPanelTab === 'legends' ? 'bg-[#00FF55]/20 text-[#00FF55]' : 'text-white/50 hover:text-white'
+            }`}
+          >
+            <Stamp size={13} />
+            圖例圖層
           </button>
         </div>
-        <div className="flex flex-col gap-1 max-h-60 overflow-y-auto pr-1">
-            {layers.map(layer => (
-              <div 
-                key={layer.id}
-                className={`flex items-center gap-2 p-1.5 rounded cursor-pointer ${activeLayerId === layer.id ? 'bg-[#2a2a2a]' : 'hover:bg-[#1a1a1a]'}`}
-                onClick={() => {
-                  updatePage({ activeLayerId: layer.id });
-                  setSelectedIds([]);
-                }}
-              >
-                <button 
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    updatePage({
-                      layers: layers.map(l => l.id === layer.id ? { ...l, visible: !l.visible } : l)
-                    });
-                    if (layer.visible) {
-                      // Deselect shapes on this layer when hiding
-                      const hiddenShapeIds = page.shapes.filter(s => (s.layerId || 'default-layer') === layer.id).map(s => s.id);
-                      setSelectedIds(prev => prev.filter(id => !hiddenShapeIds.includes(id)));
-                    }
-                  }}
-                  className="text-white/50 hover:text-white"
-                >
-                  {layer.visible ? <Eye size={14} /> : <EyeOff size={14} />}
-                </button>
-                <button 
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    updatePage({
-                      layers: layers.map(l => l.id === layer.id ? { ...l, locked: !l.locked } : l)
-                    });
-                  }}
-                  className="text-white/50 hover:text-white"
-                >
-                  {layer.locked ? <Lock size={14} /> : <Unlock size={14} />}
-                </button>
-                <input 
-                  type="text"
-                  value={layer.name}
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => {
-                    updatePage({
-                      layers: layers.map(l => l.id === layer.id ? { ...l, name: e.target.value } : l)
-                    });
-                  }}
-                  className="bg-transparent border-none outline-none text-sm text-[#E4E3E0] flex-1 min-w-0"
-                />
-                {layer.id !== 'default-layer' && (
-                  <button 
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (window.confirm(`確定要刪除圖層 "${layer.name}" 及其所有內容嗎？`)) {
-                        updatePage({
-                          layers: layers.filter(l => l.id !== layer.id),
-                          activeLayerId: activeLayerId === layer.id ? 'default-layer' : activeLayerId,
-                          shapes: page.shapes.filter(s => (s.layerId || 'default-layer') !== layer.id)
-                        });
-                      }
-                    }}
-                    className="text-white/30 hover:text-red-400"
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                )}
+
+        {leftPanelTab === 'layers' ? (
+          <>
+            <div className="flex items-center justify-between text-xs font-medium text-white/50 uppercase tracking-widest shrink-0">
+              <div className="flex items-center gap-1">
+                <LayersIcon size={14} /> 圖層管理
               </div>
-            ))}
-        </div>
+              <button 
+                onClick={() => {
+                  const newLayer = { id: generateId(), name: `圖層 ${layers.length}`, visible: true, locked: false };
+                  updatePage({
+                    layers: [...layers, newLayer],
+                    activeLayerId: newLayer.id
+                  });
+                }} 
+                className="hover:text-white"
+                title="新增圖層"
+              >
+                <Plus size={14}/>
+              </button>
+            </div>
+            <div className="flex flex-col gap-1 max-h-60 overflow-y-auto pr-1">
+                {layers.map(layer => (
+                  <div 
+                    key={layer.id}
+                    className={`flex items-center gap-2 p-1.5 rounded cursor-pointer ${activeLayerId === layer.id ? 'bg-[#2a2a2a]' : 'hover:bg-[#1a1a1a]'}`}
+                    onClick={() => {
+                      updatePage({ activeLayerId: layer.id });
+                      setSelectedIds([]);
+                    }}
+                  >
+                    <button 
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updatePage({
+                          layers: layers.map(l => l.id === layer.id ? { ...l, visible: !l.visible } : l)
+                        });
+                        if (layer.visible) {
+                          const hiddenShapeIds = page.shapes.filter(s => (s.layerId || 'default-layer') === layer.id).map(s => s.id);
+                          setSelectedIds(prev => prev.filter(id => !hiddenShapeIds.includes(id)));
+                        }
+                      }}
+                      className="text-white/50 hover:text-white"
+                    >
+                      {layer.visible ? <Eye size={14} /> : <EyeOff size={14} />}
+                    </button>
+                    <button 
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updatePage({
+                          layers: layers.map(l => l.id === layer.id ? { ...l, locked: !l.locked } : l)
+                        });
+                      }}
+                      className="text-white/50 hover:text-white"
+                    >
+                      {layer.locked ? <Lock size={14} /> : <Unlock size={14} />}
+                    </button>
+                    <input 
+                      type="text"
+                      value={layer.name}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        updatePage({
+                          layers: layers.map(l => l.id === layer.id ? { ...l, name: e.target.value } : l)
+                        });
+                      }}
+                      className="bg-transparent border-none outline-none text-sm text-[#E4E3E0] flex-1 min-w-0"
+                    />
+                    {layer.id !== 'default-layer' && (
+                      <button 
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (window.confirm(`確定要刪除圖層 "${layer.name}" 及其所有內容嗎？`)) {
+                            updatePage({
+                              layers: layers.filter(l => l.id !== layer.id),
+                              activeLayerId: activeLayerId === layer.id ? 'default-layer' : activeLayerId,
+                              shapes: page.shapes.filter(s => (s.layerId || 'default-layer') !== layer.id)
+                            });
+                          }
+                        }}
+                        className="text-white/30 hover:text-red-400"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+            </div>
+          </>
+        ) : (
+          <div className="overflow-y-auto pr-0.5">
+            <LegendPanel
+              legends={page.legends || []}
+              markers={page.legendMarkers || []}
+              activeLegendId={activeLegendId}
+              isLegendToolActive={tool === 'legend'}
+              placementSize={legendPlacementSize}
+              selectedMarkers={(page.legendMarkers || []).filter(m => selectedMarkerIds.includes(m.id))}
+              theme="dark"
+              onSelectLegendToStamp={(legendId) => {
+                setActiveLegendId(legendId);
+                setTool('legend');
+              }}
+              onChangePlacementSize={(size) => setLegendPlacementSize(size)}
+              onCommitPlacementSize={(size) => {
+                const clamped = Math.max(6, Math.min(200, Math.round(size) || 16));
+                if (page.globalLegendSize !== clamped) {
+                  updatePage({ globalLegendSize: clamped });
+                }
+              }}
+              onApplySizeToAllLegends={applyAllLegendSize}
+              onResizeSelectedMarkers={(size) => {
+                updatePage({
+                  legendMarkers: (page.legendMarkers || []).map(m =>
+                    selectedMarkerIds.includes(m.id) ? { ...m, size } : m
+                  ),
+                });
+              }}
+              onApplySizeToAllOfLegend={(legendId, size) => {
+                updatePage({
+                  legends: (page.legends || []).map(l =>
+                    l.id === legendId ? { ...l, defaultSize: size } : l
+                  ),
+                  legendMarkers: (page.legendMarkers || []).map(m =>
+                    m.legendId === legendId ? { ...m, size } : m
+                  ),
+                });
+              }}
+              onToggleLegendVisible={(legendId) => {
+                const target = (page.legends || []).find(l => l.id === legendId);
+                updatePage({
+                  legends: (page.legends || []).map(l =>
+                    l.id === legendId ? { ...l, visible: !l.visible } : l
+                  ),
+                });
+                if (target?.visible) {
+                  const hiddenIds = new Set((page.legendMarkers || []).filter(m => m.legendId === legendId).map(m => m.id));
+                  setSelectedMarkerIds(prev => prev.filter(id => !hiddenIds.has(id)));
+                }
+              }}
+              onToggleLegendLock={(legendId) => {
+                updatePage({
+                  legends: (page.legends || []).map(l =>
+                    l.id === legendId ? { ...l, locked: !l.locked } : l
+                  ),
+                });
+              }}
+              onSoloLegendVisible={(legendId) => {
+                updatePage({
+                  legends: (page.legends || []).map(l => ({
+                    ...l,
+                    visible: l.id === legendId,
+                  })),
+                });
+                const visibleIds = new Set((page.legendMarkers || []).filter(m => m.legendId === legendId).map(m => m.id));
+                setSelectedMarkerIds(prev => prev.filter(id => visibleIds.has(id)));
+              }}
+              onSetAllLegendsVisible={(visible) => {
+                updatePage({
+                  legends: (page.legends || []).map(l => ({ ...l, visible })),
+                });
+                if (!visible) setSelectedMarkerIds([]);
+              }}
+              onToggleCategoryVisible={(category, visible) => {
+                updatePage({
+                  legends: (page.legends || []).map(l =>
+                    (l.category || '其他設備') === category ? { ...l, visible } : l
+                  ),
+                });
+              }}
+              onDeleteSelectedMarkers={() => {
+                updatePage({
+                  legendMarkers: (page.legendMarkers || []).filter(
+                    m => !selectedMarkerIds.includes(m.id)
+                  ),
+                });
+                setSelectedMarkerIds([]);
+              }}
+              onOpenLegendForm={() => setShowLegendFormModal(true)}
+              onOpenPdfExport={() => setShowPdfExportModal(true)}
+              onLoadDefaultPresets={() => {
+                const sizeToUse = page.globalLegendSize ?? legendPlacementSize ?? 16;
+                const presets = createDefaultLegendPresets(sizeToUse);
+                updatePage({ legends: presets, legendMarkers: page.legendMarkers || [], globalLegendSize: sizeToUse });
+                setActiveLegendId(presets[0].id);
+              }}
+            />
+          </div>
+        )}
       </div>
 
       <div className={`w-full h-full ${isPanning ? 'cursor-grab active:cursor-grabbing' : tool === 'select' ? 'cursor-default' : 'cursor-crosshair'}`}>
@@ -664,6 +1072,13 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
               fill="transparent"
             />
             {renderGrid()}
+            {bgImageObj && (
+              <KonvaImage 
+                image={bgImageObj} 
+                opacity={page.backgroundOpacity ?? 0.5} 
+                listening={false}
+              />
+            )}
           </Layer>
           <Layer>
             {selectionBox && (
@@ -826,7 +1241,22 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
                 const dy = p2.y - p1.y;
                 const angle = Math.atan2(dy, dx) * 180 / Math.PI;
                 const length = Math.sqrt(dx*dx + dy*dy);
-                const text = `${shape.value?.toFixed(1) || length.toFixed(1)} ${shape.unit || 'px'}`;
+                
+                const baseValue = shape.value || length;
+                const baseUnit = shape.unit || 'px';
+                const displayUnit = page.dimensionUnit || baseUnit;
+                
+                let displayValue = baseValue;
+                if (baseUnit !== displayUnit) {
+                  const toMeters: Record<string, number> = {
+                    'mm': 0.001, 'cm': 0.01, 'm': 1, 'in': 0.0254, 'ft': 0.3048, 'px': 1
+                  };
+                  const fromM = toMeters[baseUnit.toLowerCase()] || 1;
+                  const toM = toMeters[displayUnit.toLowerCase()] || 1;
+                  displayValue = baseValue * (fromM / toM);
+                }
+
+                const text = `${displayValue.toFixed(page.dimensionPrecision ?? 2)} ${displayUnit}`;
                 return (
                   <Group key={shape.id} {...commonProps}>
                     <Line points={[p1.x, p1.y, p2.x, p2.y]} stroke={stroke} strokeWidth={shape.strokeWidth / page.stageScale} />
@@ -839,7 +1269,7 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
                       fill={stroke} 
                       fontSize={20 / page.stageScale} 
                       align="center"
-                      offsetX={((text.length * 8) / 2) / page.stageScale} 
+                      offsetX={((text.length * (10 / page.stageScale)) / 2)} 
                     />
                   </Group>
                 );
@@ -848,26 +1278,30 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
             })}
 
             {/* Drawing Preview */}
-            {isDrawing && currentPoints.length === 2 && (
+            {isDrawing && currentPoints.length >= 2 && (
               <Group>
                 {(tool === 'line' || tool === 'door_swing' || tool === 'door_sliding' || tool === 'window' || tool === 'dimension' || tool === 'scale') && (
                   <Line 
-                    points={[currentPoints[0].x, currentPoints[0].y, currentPoints[1].x, currentPoints[1].y]}
+                    points={currentPoints.flatMap(p => [p.x, p.y])}
                     stroke={strokeColor} strokeWidth={strokeWidth / page.stageScale} opacity={0.6}
                   />
                 )}
-                {(tool === 'line' || tool === 'door_swing' || tool === 'door_sliding' || tool === 'window' || tool === 'dimension' || tool === 'scale') && (
-                  <Text 
-                    x={currentPoints[1].x + 10 / page.stageScale} 
-                    y={currentPoints[1].y + 10 / page.stageScale} 
-                    text={getFormatDistance(currentPoints[0], currentPoints[1])}
-                    fill="#00FF55"
-                    fontSize={20 / page.stageScale}
-                    shadowColor="black"
-                    shadowBlur={4}
-                    strokeEnabled={false}
-                  />
-                )}
+                {(tool === 'line' || tool === 'door_swing' || tool === 'door_sliding' || tool === 'window' || tool === 'dimension' || tool === 'scale') && (() => {
+                  const p1 = currentPoints[currentPoints.length - 2];
+                  const p2 = currentPoints[currentPoints.length - 1];
+                  return (
+                    <Text 
+                      x={p2.x + 10 / page.stageScale} 
+                      y={p2.y + 10 / page.stageScale} 
+                      text={getFormatDistance(p1, p2)}
+                      fill="#00FF55"
+                      fontSize={20 / page.stageScale}
+                      shadowColor="black"
+                      shadowBlur={4}
+                      strokeEnabled={false}
+                    />
+                  );
+                })()}
                 {tool === 'rect' && (
                   <Rect 
                     x={Math.min(currentPoints[0].x, currentPoints[1].x)}
@@ -886,8 +1320,131 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
                 )}
               </Group>
             )}
+
+            {/* Legend Markers Layer */}
+            <LegendOverlayLayer
+              legends={page.legends || []}
+              markers={page.legendMarkers || []}
+              stageScale={page.stageScale}
+              selectedMarkerIds={selectedMarkerIds}
+              canInteract={tool === 'select'}
+              onSelectMarker={(markerId, shiftKey) => {
+                if (shiftKey) {
+                  setSelectedMarkerIds(prev =>
+                    prev.includes(markerId) ? prev.filter(id => id !== markerId) : [...prev, markerId]
+                  );
+                } else {
+                  setSelectedMarkerIds([markerId]);
+                  setSelectedIds([]);
+                }
+                setLeftPanelTab('legends');
+              }}
+              onMoveMarker={(markerId, x, y) => {
+                updatePage({
+                  legendMarkers: (page.legendMarkers || []).map(m =>
+                    m.id === markerId ? { ...m, x, y } : m
+                  ),
+                });
+              }}
+              onResizeMarker={(markerId, newSize) => {
+                updatePage({
+                  legendMarkers: (page.legendMarkers || []).map(m =>
+                    m.id === markerId ? { ...m, size: newSize } : m
+                  ),
+                });
+              }}
+              previewMarker={(() => {
+                if (tool !== 'legend' || !legendPreviewPoint) return null;
+                const leg = (page.legends || []).find(l => l.id === activeLegendId) || (page.legends || [])[0];
+                if (!leg) return null;
+                return {
+                  legend: leg,
+                  x: legendPreviewPoint.x,
+                  y: legendPreviewPoint.y,
+                  size: legendPlacementSize || leg.defaultSize || 16,
+                };
+              })()}
+            />
           </Layer>
         </Stage>
+
+        {/* Quick Legend Stamp Bar in CAD Mode */}
+        {tool === 'legend' && (page.legends || []).length > 0 && (
+          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 bg-[#141414] border border-[#00FF55]/60 shadow-2xl px-4 py-2.5 rounded-xl flex items-center gap-3 max-w-[90%]">
+            <div className="flex items-center gap-1.5 overflow-x-auto max-w-md py-0.5">
+              {(page.legends || []).map((leg) => {
+                const isCurrent = (activeLegendId || page.legends![0]?.id) === leg.id;
+                return (
+                  <button
+                    key={leg.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveLegendId(leg.id);
+                    }}
+                    className={`px-2.5 py-1 rounded border text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                      isCurrent
+                        ? 'bg-[#00FF55] text-black border-[#00FF55] font-bold'
+                        : 'bg-[#1f1f1f] text-white border-[#2a2a2a] hover:border-white/40'
+                    }`}
+                  >
+                    <LegendSymbolIcon symbol={leg.symbol} color={leg.color} code={leg.code} size={15} />
+                    <span className="font-mono font-bold">{leg.code}</span>
+                    <span>{leg.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="w-[1px] h-6 bg-[#2a2a2a] shrink-0" />
+            <div className="flex items-center gap-2 shrink-0 text-white">
+              <span className="text-[11px] font-bold">大小</span>
+              <input
+                type="range"
+                min={6}
+                max={200}
+                value={legendPlacementSize}
+                onChange={(e) => setLegendPlacementSize(parseInt(e.target.value) || 16)}
+                onPointerUp={() => {
+                  if (page.globalLegendSize !== legendPlacementSize) {
+                    updatePage({ globalLegendSize: legendPlacementSize });
+                  }
+                }}
+                className="w-24 accent-[#00FF55]"
+              />
+              <input
+                type="number"
+                min={6}
+                max={200}
+                value={legendPlacementSize}
+                onChange={(e) => {
+                  const val = Math.max(6, Math.min(200, parseInt(e.target.value) || 16));
+                  setLegendPlacementSize(val);
+                }}
+                onBlur={() => {
+                  if (page.globalLegendSize !== legendPlacementSize) {
+                    updatePage({ globalLegendSize: legendPlacementSize });
+                  }
+                }}
+                className="w-12 px-1 py-0.5 text-xs font-mono tabular-nums text-right border border-[#333] outline-none bg-[#1a1a1a] text-white rounded"
+              />
+              <span className="text-[11px] font-mono opacity-60">px</span>
+              <button
+                type="button"
+                onClick={() => applyAllLegendSize(legendPlacementSize)}
+                className="px-2 py-1 rounded border border-[#00FF55]/50 bg-[#00FF55]/15 text-[#00FF55] hover:bg-[#00FF55]/25 text-[11px] font-bold whitespace-nowrap transition-colors"
+                title="將此大小統一套用至所有圖例與已標記點位"
+              >
+                套用全部
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTool('select')}
+              className="px-3 py-1 rounded bg-[#00FF55] text-black text-xs font-bold whitespace-nowrap shrink-0"
+            >
+              完成標記
+            </button>
+          </div>
+        )}
       </div>
       <AnimatePresence>
         {textPromptData.show && (
@@ -1032,6 +1589,38 @@ export const CADSystem: React.FC<CADSystemProps> = ({ page, updatePage }) => {
           </div>
         </div>
       )}
+
+      {/* Legend Form & PDF Export Modals */}
+      <LegendFormModal
+        isOpen={showLegendFormModal}
+        onClose={() => setShowLegendFormModal(false)}
+        legends={page.legends || []}
+        markers={page.legendMarkers || []}
+        globalSize={page.globalLegendSize ?? legendPlacementSize}
+        onSaveLegends={(nextLegends, nextMarkers) => {
+          updatePage({
+            legends: nextLegends,
+            ...(nextMarkers !== undefined ? { legendMarkers: nextMarkers } : {}),
+          });
+        }}
+        onApplyGlobalSize={applyAllLegendSize}
+        onSelectLegendForPlacement={(legendId) => {
+          setActiveLegendId(legendId);
+          setLeftPanelTab('legends');
+          setTool('legend');
+        }}
+      />
+      <PdfExportModal
+        isOpen={showPdfExportModal}
+        onClose={() => setShowPdfExportModal(false)}
+        defaultTitle={page.name}
+        mode="cad"
+        backgroundImageSrc={page.backgroundImage}
+        cadShapes={page.shapes}
+        cadLayers={layers}
+        legends={page.legends || []}
+        markers={page.legendMarkers || []}
+      />
     </div>
   );
 };

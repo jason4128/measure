@@ -50,6 +50,43 @@ export interface Measurement {
   layerId?: string;
 }
 
+export type LegendSymbolType =
+  | 'circle'
+  | 'circle_cross'
+  | 'square'
+  | 'square_filled'
+  | 'triangle'
+  | 'diamond'
+  | 'star'
+  | 'cross'
+  | 'hexagon'
+  | 'double_circle'
+  | 'code_badge';
+
+export interface LegendDefinition {
+  id: string;
+  code: string;
+  name: string;
+  category: string;
+  symbol: LegendSymbolType;
+  color: string;
+  defaultSize: number;
+  visible: boolean;
+  locked?: boolean;
+  note?: string;
+}
+
+export interface LegendMarker {
+  id: string;
+  legendId: string;
+  x: number;
+  y: number;
+  size: number;
+  rotation?: number;
+  label?: string;
+  showCode?: boolean;
+}
+
 export interface ProjectPage {
   id: string;
   name: string;
@@ -62,9 +99,12 @@ export interface ProjectPage {
   stagePos: Point;
   layers?: ProjectLayer[];
   activeLayerId?: string;
+  legends?: LegendDefinition[];
+  legendMarkers?: LegendMarker[];
+  globalLegendSize?: number;
 }
 
-export type Tool = 'select' | 'scale' | 'length' | 'area' | 'rect' | 'wall' | 'door';
+export type Tool = 'select' | 'scale' | 'length' | 'area' | 'rect' | 'wall' | 'door' | 'legend';
 
 export type AppMode = 'measure' | 'cad';
 
@@ -99,6 +139,13 @@ export interface CADPage {
   scale?: Scale | null;
   layers?: CADLayer[];
   activeLayerId?: string;
+  dimensionUnit?: string;
+  dimensionPrecision?: number;
+  backgroundImage?: string;
+  backgroundOpacity?: number;
+  legends?: LegendDefinition[];
+  legendMarkers?: LegendMarker[];
+  globalLegendSize?: number;
 }
 
 export interface AppState {

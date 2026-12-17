@@ -29,16 +29,23 @@ import {
   Eye,
   EyeOff,
   Undo,
-  Redo
+  Redo,
+  Stamp,
+  FileDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Stage, Layer, Image as KonvaImage, Line, Circle, Text, Group, Rect } from 'react-konva';
 import useImage from 'use-image';
-import { Tool, Point, Measurement, Scale, ProjectPage, Wall, Door, CADPage, CADShape, AppMode } from './types';
+import { Tool, Point, Measurement, Scale, ProjectPage, Wall, Door, CADPage, CADShape, AppMode, LegendDefinition, LegendMarker } from './types';
 import { GoogleGenAI, Type } from "@google/genai";
 import * as pdfjs from 'pdfjs-dist';
 import { ThreeDViewer } from './components/ThreeDViewer';
 import { CADSystem } from './components/CADSystem';
+import { LegendFormModal } from './components/LegendFormModal';
+import { LegendOverlayLayer } from './components/LegendOverlayLayer';
+import { LegendPanel } from './components/LegendPanel';
+import { PdfExportModal } from './components/PdfExportModal';
+import { createDefaultLegendPresets, LegendSymbolIcon } from './utils/legendPresets';
 import { db, auth } from './firebase';
 import { GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User, signInWithEmailAndPassword, createUserWithEmailAndPassword } from 'firebase/auth';
 import { collection, doc, setDoc, getDocs, query, where, deleteDoc, serverTimestamp } from 'firebase/firestore';
@@ -132,6 +139,13 @@ export default function App() {
   const [isEditingScale, setIsEditingScale] = useState(false);
   const [isSpacePressed, setIsSpacePressed] = useState(false);
   const [isMiddleMouseDown, setIsMiddleMouseDown] = useState(false);
+
+  // Legend state for Measure Mode
+  const [showLegendFormModal, setShowLegendFormModal] = useState(false);
+  const [showPdfExportModal, setShowPdfExportModal] = useState(false);
+  const [activeLegendId, setActiveLegendId] = useState<string | null>(null);
+  const [legendPlacementSize, setLegendPlacementSize] = useState<number>(16);
+  const [selectedMarkerIds, setSelectedMarkerIds] = useState<string[]>([]);
   const [confirmModal, setConfirmModal] = useState<{
     show: boolean;
     title: string;
@@ -399,6 +413,23 @@ export default function App() {
   const currentPage = pages.find(p => p.id === currentPageId);
   const [image] = useImage(currentPage?.imageSrc || '');
 
+  useEffect(() => {
+    if (currentPage) {
+      setLegendPlacementSize(currentPage.globalLegendSize ?? 16);
+    }
+  }, [currentPage?.id]);
+
+  const applyAllLegendSize = useCallback((size: number) => {
+    const clamped = Math.max(6, Math.min(200, Math.round(size) || 16));
+    setLegendPlacementSize(clamped);
+    if (!currentPage) return;
+    updateCurrentPage({
+      globalLegendSize: clamped,
+      legends: (currentPage.legends || []).map(l => ({ ...l, defaultSize: clamped })),
+      legendMarkers: (currentPage.legendMarkers || []).map(m => ({ ...m, size: clamped })),
+    });
+  }, [currentPage, updateCurrentPage]);
+
   const currentCadPage = cadPages.find(p => p.id === currentCadPageId) || null;
 
   const updateCurrentCadPage = useCallback((updates: Partial<CADPage>) => {
@@ -477,19 +508,23 @@ export default function App() {
         setCurrentPoints([]);
         setIsDrawing(false);
         setSelectedIds([]);
+        setSelectedMarkerIds([]);
       }
 
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedIds.length > 0 && currentPage) {
+        if ((selectedIds.length > 0 || selectedMarkerIds.length > 0) && currentPage) {
           const newMeasurements = currentPage.measurements.filter(m => !selectedIds.includes(m.id));
           const newWalls = currentPage.walls.filter(w => !selectedIds.includes(w.id));
           const newDoors = currentPage.doors.filter(d => !selectedIds.includes(d.id));
+          const newMarkers = (currentPage.legendMarkers || []).filter(m => !selectedMarkerIds.includes(m.id));
           updateCurrentPage({ 
             measurements: newMeasurements,
             walls: newWalls,
-            doors: newDoors
+            doors: newDoors,
+            legendMarkers: newMarkers
           });
           setSelectedIds([]);
+          setSelectedMarkerIds([]);
         }
       }
     };
@@ -514,7 +549,7 @@ export default function App() {
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('mouseup', handleGlobalMouseUp);
     };
-  }, [selectedIds, currentPage, updateCurrentPage]);
+  }, [selectedIds, selectedMarkerIds, currentPage, updateCurrentPage]);
 
   // Handle image upload
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -666,7 +701,38 @@ export default function App() {
       if (e.target === stage) {
         setSelectionBox({ start: point, current: point });
         setSelectedIds([]);
+        setSelectedMarkerIds([]);
       }
+      return;
+    }
+
+    if (tool === 'legend') {
+      const currentLegends = currentPage.legends || [];
+      if (currentLegends.length === 0) {
+        setShowLegendFormModal(true);
+        return;
+      }
+      const targetLegend = currentLegends.find(l => l.id === activeLegendId) || currentLegends[0];
+      if (!targetLegend) return;
+      const sizeToUse = Math.max(6, Math.min(200, legendPlacementSize || currentPage.globalLegendSize || targetLegend.defaultSize || 16));
+      const newMarker: LegendMarker = {
+        id: generateId(),
+        legendId: targetLegend.id,
+        x: point.x,
+        y: point.y,
+        size: sizeToUse,
+        showCode: true,
+      };
+      // Ensure legend is visible when placing it
+      const updatedLegends = targetLegend.visible
+        ? currentLegends
+        : currentLegends.map(l => l.id === targetLegend.id ? { ...l, visible: true } : l);
+      updateCurrentPage({
+        legends: updatedLegends,
+        legendMarkers: [...(currentPage.legendMarkers || []), newMarker],
+        ...(currentPage.globalLegendSize !== sizeToUse ? { globalLegendSize: sizeToUse } : {}),
+      });
+      setSelectedMarkerIds([newMarker.id]);
       return;
     }
 
@@ -894,7 +960,14 @@ export default function App() {
             return shapeMinX >= minX && shapeMaxX <= maxX && shapeMinY >= minY && shapeMaxY <= maxY;
         }).map(d => d.id) || [];
 
+        const toSelectMarkers = (currentPage?.legendMarkers || []).filter(marker => {
+            const leg = (currentPage?.legends || []).find(l => l.id === marker.legendId);
+            if (leg && (!leg.visible || leg.locked)) return false;
+            return marker.x >= minX && marker.x <= maxX && marker.y >= minY && marker.y <= maxY;
+        }).map(m => m.id);
+
         setSelectedIds([...toSelectM, ...toSelectW, ...toSelectD]);
+        setSelectedMarkerIds(toSelectMarkers);
         setSelectionBox(null);
     }
   };
@@ -1091,10 +1164,13 @@ export default function App() {
   };
 
   const saveProject = () => {
-    if (pages.length === 0) return;
+    if (pages.length === 0 && cadPages.length === 0) return;
     const projectData = {
       pages,
+      cadPages,
       currentPageId,
+      currentCadPageId,
+      appMode,
       version: '2.0'
     };
     const blob = new Blob([JSON.stringify(projectData)], { type: 'application/json' });
@@ -1113,8 +1189,13 @@ export default function App() {
         try {
           const data = JSON.parse(reader.result as string);
           if (data.version === '2.0') {
-            setPages(data.pages);
-            setCurrentPageId(data.currentPageId);
+            setPages(data.pages || []);
+            setCurrentPageId(data.currentPageId || null);
+            if (Array.isArray(data.cadPages)) {
+              setCadPages(data.cadPages);
+              setCurrentCadPageId(data.currentCadPageId || null);
+            }
+            if (data.appMode) setAppMode(data.appMode);
           } else {
             // Legacy support
             const legacyPage: ProjectPage = {
@@ -1756,8 +1837,140 @@ export default function App() {
                 label="繪製門" 
                 disabled={!currentPage?.scale}
               />
+              <ToolButton 
+                active={tool === 'legend'} 
+                onClick={() => {
+                  if (!currentPage) return;
+                  const existingLegends = currentPage.legends || [];
+                  if (existingLegends.length === 0) {
+                    const sizeToUse = currentPage.globalLegendSize ?? legendPlacementSize ?? 16;
+                    const presets = createDefaultLegendPresets(sizeToUse);
+                    updateCurrentPage({ legends: presets, legendMarkers: currentPage.legendMarkers || [], globalLegendSize: sizeToUse });
+                    setActiveLegendId(presets[0].id);
+                  } else if (!activeLegendId || !existingLegends.some(l => l.id === activeLegendId)) {
+                    setActiveLegendId(existingLegends[0].id);
+                  }
+                  setTool('legend');
+                  setCurrentPoints([]);
+                  setIsDrawing(false);
+                }} 
+                icon={<Stamp size={18} />} 
+                label="標記圖例" 
+                disabled={!currentPage}
+              />
+              <ToolButton 
+                active={false} 
+                onClick={() => setShowPdfExportModal(true)} 
+                icon={<FileDown size={18} />} 
+                label="輸出PDF" 
+                disabled={!currentPage}
+              />
             </div>
           </section>
+
+          {/* Legend Form, Markers & Layer Visibility */}
+          {currentPage && (
+            <section className="p-3 border border-[#141414] bg-white/60">
+              <LegendPanel
+                legends={currentPage.legends || []}
+                markers={currentPage.legendMarkers || []}
+                activeLegendId={activeLegendId}
+                isLegendToolActive={tool === 'legend'}
+                placementSize={legendPlacementSize}
+                selectedMarkers={(currentPage.legendMarkers || []).filter(m => selectedMarkerIds.includes(m.id))}
+                theme="light"
+                onSelectLegendToStamp={(legendId) => {
+                  setActiveLegendId(legendId);
+                  setTool('legend');
+                  setCurrentPoints([]);
+                  setIsDrawing(false);
+                }}
+                onChangePlacementSize={(size) => setLegendPlacementSize(size)}
+                onCommitPlacementSize={(size) => {
+                  const clamped = Math.max(6, Math.min(200, Math.round(size) || 16));
+                  if (currentPage.globalLegendSize !== clamped) {
+                    updateCurrentPage({ globalLegendSize: clamped });
+                  }
+                }}
+                onApplySizeToAllLegends={applyAllLegendSize}
+                onResizeSelectedMarkers={(size) => {
+                  updateCurrentPage({
+                    legendMarkers: (currentPage.legendMarkers || []).map(m =>
+                      selectedMarkerIds.includes(m.id) ? { ...m, size } : m
+                    ),
+                  });
+                }}
+                onApplySizeToAllOfLegend={(legendId, size) => {
+                  updateCurrentPage({
+                    legends: (currentPage.legends || []).map(l =>
+                      l.id === legendId ? { ...l, defaultSize: size } : l
+                    ),
+                    legendMarkers: (currentPage.legendMarkers || []).map(m =>
+                      m.legendId === legendId ? { ...m, size } : m
+                    ),
+                  });
+                }}
+                onToggleLegendVisible={(legendId) => {
+                  const target = (currentPage.legends || []).find(l => l.id === legendId);
+                  updateCurrentPage({
+                    legends: (currentPage.legends || []).map(l =>
+                      l.id === legendId ? { ...l, visible: !l.visible } : l
+                    ),
+                  });
+                  if (target?.visible) {
+                    const hiddenIds = new Set((currentPage.legendMarkers || []).filter(m => m.legendId === legendId).map(m => m.id));
+                    setSelectedMarkerIds(prev => prev.filter(id => !hiddenIds.has(id)));
+                  }
+                }}
+                onToggleLegendLock={(legendId) => {
+                  updateCurrentPage({
+                    legends: (currentPage.legends || []).map(l =>
+                      l.id === legendId ? { ...l, locked: !l.locked } : l
+                    ),
+                  });
+                }}
+                onSoloLegendVisible={(legendId) => {
+                  updateCurrentPage({
+                    legends: (currentPage.legends || []).map(l => ({
+                      ...l,
+                      visible: l.id === legendId,
+                    })),
+                  });
+                  const visibleIds = new Set((currentPage.legendMarkers || []).filter(m => m.legendId === legendId).map(m => m.id));
+                  setSelectedMarkerIds(prev => prev.filter(id => visibleIds.has(id)));
+                }}
+                onSetAllLegendsVisible={(visible) => {
+                  updateCurrentPage({
+                    legends: (currentPage.legends || []).map(l => ({ ...l, visible })),
+                  });
+                  if (!visible) setSelectedMarkerIds([]);
+                }}
+                onToggleCategoryVisible={(category, visible) => {
+                  updateCurrentPage({
+                    legends: (currentPage.legends || []).map(l =>
+                      (l.category || '其他設備') === category ? { ...l, visible } : l
+                    ),
+                  });
+                }}
+                onDeleteSelectedMarkers={() => {
+                  updateCurrentPage({
+                    legendMarkers: (currentPage.legendMarkers || []).filter(
+                      m => !selectedMarkerIds.includes(m.id)
+                    ),
+                  });
+                  setSelectedMarkerIds([]);
+                }}
+                onOpenLegendForm={() => setShowLegendFormModal(true)}
+                onOpenPdfExport={() => setShowPdfExportModal(true)}
+                onLoadDefaultPresets={() => {
+                  const sizeToUse = currentPage.globalLegendSize ?? legendPlacementSize ?? 16;
+                  const presets = createDefaultLegendPresets(sizeToUse);
+                  updateCurrentPage({ legends: presets, legendMarkers: currentPage.legendMarkers || [], globalLegendSize: sizeToUse });
+                  setActiveLegendId(presets[0].id);
+                }}
+              />
+            </section>
+          )}
 
           {/* Project Layers */}
           {currentPage && (
@@ -2743,6 +2956,50 @@ export default function App() {
                     align="center"
                   />
                 )}
+
+                {/* Legend Markers Layer */}
+                <LegendOverlayLayer
+                  legends={currentPage.legends || []}
+                  markers={currentPage.legendMarkers || []}
+                  stageScale={currentPage.stageScale}
+                  selectedMarkerIds={selectedMarkerIds}
+                  canInteract={tool === 'select'}
+                  onSelectMarker={(markerId, shiftKey) => {
+                    if (shiftKey) {
+                      setSelectedMarkerIds(prev =>
+                        prev.includes(markerId) ? prev.filter(id => id !== markerId) : [...prev, markerId]
+                      );
+                    } else {
+                      setSelectedMarkerIds([markerId]);
+                      setSelectedIds([]);
+                    }
+                  }}
+                  onMoveMarker={(markerId, x, y) => {
+                    updateCurrentPage({
+                      legendMarkers: (currentPage.legendMarkers || []).map(m =>
+                        m.id === markerId ? { ...m, x, y } : m
+                      ),
+                    });
+                  }}
+                  onResizeMarker={(markerId, newSize) => {
+                    updateCurrentPage({
+                      legendMarkers: (currentPage.legendMarkers || []).map(m =>
+                        m.id === markerId ? { ...m, size: newSize } : m
+                      ),
+                    });
+                  }}
+                  previewMarker={(() => {
+                    if (tool !== 'legend' || !previewPoint) return null;
+                    const leg = (currentPage.legends || []).find(l => l.id === activeLegendId) || (currentPage.legends || [])[0];
+                    if (!leg) return null;
+                    return {
+                      legend: leg,
+                      x: previewPoint.x,
+                      y: previewPoint.y,
+                      size: legendPlacementSize || leg.defaultSize || 16,
+                    };
+                  })()}
+                />
               </Layer>
             </Stage>
 
@@ -2783,11 +3040,90 @@ export default function App() {
                     <Info size={14} />
                     {tool === 'scale' ? '點擊兩點定義已知距離' : 
                      tool === 'length' ? '點擊多點測量長度，點擊最後一點完成' : 
+                     tool === 'legend' ? '點擊平面圖標記圖例（可調整大小，按 ESC 返回選取）' :
                      '點擊多點繪製面積，點擊第一點閉合'}
                   </motion.div>
                 )}
               </AnimatePresence>
             </div>
+
+            {/* Quick Legend Stamp Bar on Canvas when Legend Tool is active */}
+            {tool === 'legend' && (currentPage.legends || []).length > 0 && (
+              <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 bg-white border border-[#141414] shadow-2xl px-4 py-2.5 flex items-center gap-3 max-w-[90%]">
+                <div className="flex items-center gap-1.5 overflow-x-auto max-w-md py-0.5">
+                  {(currentPage.legends || []).map((leg) => {
+                    const isCurrent = (activeLegendId || currentPage.legends![0]?.id) === leg.id;
+                    return (
+                      <button
+                        key={leg.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveLegendId(leg.id);
+                        }}
+                        className={`px-2.5 py-1 border text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                          isCurrent
+                            ? 'bg-[#141414] text-white border-[#141414]'
+                            : 'bg-[#F8F8F6] text-[#141414] border-[#141414]/25 hover:border-[#141414]'
+                        }`}
+                      >
+                        <LegendSymbolIcon symbol={leg.symbol} color={leg.color} code={leg.code} size={15} />
+                        <span className="font-mono font-bold">{leg.code}</span>
+                        <span>{leg.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="w-[1px] h-6 bg-[#141414]/20 shrink-0" />
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[11px] font-bold">大小</span>
+                  <input
+                    type="range"
+                    min={6}
+                    max={200}
+                    value={legendPlacementSize}
+                    onChange={(e) => setLegendPlacementSize(parseInt(e.target.value) || 16)}
+                    onPointerUp={() => {
+                      if (currentPage.globalLegendSize !== legendPlacementSize) {
+                        updateCurrentPage({ globalLegendSize: legendPlacementSize });
+                      }
+                    }}
+                    className="w-24 accent-[#141414]"
+                  />
+                  <input
+                    type="number"
+                    min={6}
+                    max={200}
+                    value={legendPlacementSize}
+                    onChange={(e) => {
+                      const val = Math.max(6, Math.min(200, parseInt(e.target.value) || 16));
+                      setLegendPlacementSize(val);
+                    }}
+                    onBlur={() => {
+                      if (currentPage.globalLegendSize !== legendPlacementSize) {
+                        updateCurrentPage({ globalLegendSize: legendPlacementSize });
+                      }
+                    }}
+                    className="w-12 px-1 py-0.5 text-xs font-mono tabular-nums text-right border border-[#141414]/30 outline-none bg-[#F8F8F6]"
+                  />
+                  <span className="text-[11px] font-mono opacity-60">px</span>
+                  <button
+                    type="button"
+                    onClick={() => applyAllLegendSize(legendPlacementSize)}
+                    className="px-2 py-1 border border-[#141414] bg-white hover:bg-[#141414] hover:text-white text-[11px] font-bold whitespace-nowrap transition-colors"
+                    title="將此大小統一套用至所有圖例與已標記點位"
+                  >
+                    套用全部
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTool('select')}
+                  className="px-2.5 py-1 bg-[#141414] text-white text-xs font-bold whitespace-nowrap shrink-0"
+                >
+                  完成標記
+                </button>
+              </div>
+            )}
 
             {/* Finish/Cancel Buttons for Drawing */}
             {isDrawing && (tool === 'length' || tool === 'area') && currentPoints.length > 0 && (
@@ -3143,6 +3479,42 @@ export default function App() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* Legend Form Modal & PDF Export Modal for Measure Mode */}
+      {currentPage && (
+        <>
+          <LegendFormModal
+            isOpen={showLegendFormModal}
+            onClose={() => setShowLegendFormModal(false)}
+            legends={currentPage.legends || []}
+            markers={currentPage.legendMarkers || []}
+            globalSize={currentPage.globalLegendSize ?? legendPlacementSize}
+            onSaveLegends={(nextLegends, nextMarkers) => {
+              updateCurrentPage({
+                legends: nextLegends,
+                ...(nextMarkers !== undefined ? { legendMarkers: nextMarkers } : {}),
+              });
+            }}
+            onApplyGlobalSize={applyAllLegendSize}
+            onSelectLegendForPlacement={(legendId) => {
+              setActiveLegendId(legendId);
+              setTool('legend');
+            }}
+          />
+          <PdfExportModal
+            isOpen={showPdfExportModal}
+            onClose={() => setShowPdfExportModal(false)}
+            defaultTitle={currentPage.name}
+            mode="measure"
+            backgroundImageSrc={currentPage.imageSrc}
+            measurements={currentPage.measurements}
+            walls={currentPage.walls}
+            doors={currentPage.doors}
+            legends={currentPage.legends || []}
+            markers={currentPage.legendMarkers || []}
+          />
+        </>
+      )}
 
       {/* Hidden Inputs */}
       <input 
